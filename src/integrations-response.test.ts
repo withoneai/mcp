@@ -105,6 +105,58 @@ describe('buildIntegrationsResponse', () => {
     });
   });
 
+  it("drops a rule's action whose level the key's methods refuse", () => {
+    const server: KeyAccessDocument = { methods: ['GET'], rules: [{ type: 'connection', connectionKey: key('gmail'), actionIds: ['act_list', 'act_send'] }] };
+    const r = buildIntegrationsResponse([conn('gmail')], settings({ server, resolved: [LIST, SEND] }));
+    assert.deepEqual(r.connections[0].access, {
+      policy: 'actions',
+      actions: [{ actionId: 'act_list', title: 'List Emails', method: 'GET', access: 'read' }],
+      level: 'custom',
+    });
+  });
+
+  it("judges a rule's action by its level, not its method", () => {
+    const server: KeyAccessDocument = { methods: ['GET'], rules: [{ type: 'connection', connectionKey: key('gmail'), actionIds: ['act_search'] }] };
+    const r = buildIntegrationsResponse([conn('gmail')], settings({ server, resolved: [SEARCH] }));
+    assert.deepEqual(r.connections[0].access, {
+      policy: 'actions',
+      actions: [{ actionId: 'act_search', title: 'Search Emails', method: 'POST', access: 'read' }],
+      level: 'custom',
+    });
+  });
+
+  it('reaches every connection of an app a link-invited key names, under that rule', () => {
+    const gmail: Connection = { ...conn('gmail'), connector: 'conn_def::gmail' };
+    const stripe: Connection = { ...conn('stripe'), connector: 'conn_def::stripe' };
+    const hubspot: Connection = { ...conn('hubspot'), connector: 'conn_def::hubspot' };
+    const server: KeyAccessDocument = {
+      methods: null,
+      rules: [
+        { type: 'connectionDefinition', connectionDefinitionId: 'conn_def::gmail', methods: ['GET'] },
+        { type: 'connectionDefinition', connectionDefinitionId: 'conn_def::stripe' },
+      ],
+    };
+    const r = buildIntegrationsResponse([gmail, stripe, hubspot], settings({ server }));
+    assert.deepEqual(
+      r.connections.map((c) => [c.platform, c.access.level]),
+      [['gmail', 'read-only'], ['stripe', 'full']]
+    );
+  });
+
+  it("keeps a rule's action whose catalog platform differs from its connection's", () => {
+    const sendAsMail: ResolvedAllowedAction = { ...SEND, platform: 'gmail-v2' };
+    const server: KeyAccessDocument = { methods: null, rules: [{ type: 'connection', connectionKey: key('gmail'), actionIds: ['act_send'] }] };
+    const r = buildIntegrationsResponse([conn('gmail')], settings({ server, resolved: [sendAsMail] }));
+    assert.deepEqual(r.connections[0].access, {
+      policy: 'actions',
+      actions: [{ actionId: 'act_send', title: 'Send Email', method: 'POST', access: 'write' }],
+      level: 'custom',
+    });
+
+    const local = buildIntegrationsResponse([conn('gmail')], settings({ actionIds: ['act_send'], resolved: [sendAsMail] }));
+    assert.deepEqual(local.connections[0].access, { policy: 'actions', actions: [], level: 'none' }, 'an id named only locally still needs its platform');
+  });
+
   it("reports the person's level and what a call may really do", () => {
     const viewerLevels = new Map<string, ViewerAccessLevel>([[key('gmail'), 'read'], [key('slack'), 'none']]);
     const r = buildIntegrationsResponse([conn('gmail'), conn('slack'), conn('hubspot')], settings({ viewerLevels }));

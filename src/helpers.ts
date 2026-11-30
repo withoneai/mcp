@@ -7,7 +7,7 @@
  * @author One
  */
 
-import { AccessLevel, ActionAccess, PaginatedResponse, PermissionLevel, ConnectionAccess, ResolvedAllowedAction, Connection, ConnectionDefinition, KeyAccessDocument, ListIntegrationsResponse, ViewerAccessLevel } from './types.js';
+import { AccessLevel, ActionAccess, PaginatedResponse, PermissionLevel, ConnectionAccess, ResolvedAllowedAction, Connection, ConnectionDefinition, KeyAccessDocument, KeyAccessRule, ListIntegrationsResponse, ViewerAccessLevel } from './types.js';
 import axios, { AxiosResponse } from 'axios';
 import { ToolError } from './tool-error.js';
 import {
@@ -370,23 +370,45 @@ export interface AccessEnvelope {
   reachable: boolean;
   methods: string[] | null;
   actionIds: string[] | null;
+  /**
+   * Whether `actionIds` come from a key rule that ties them to this
+   * connection, so an action stays listed even when its catalog platform
+   * differs from the connection's.
+   */
+  actionsBound: boolean;
 }
 
-const UNRESTRICTED: AccessEnvelope = { reachable: true, methods: null, actionIds: null };
-const UNREACHABLE: AccessEnvelope = { reachable: false, methods: [], actionIds: [] };
+const UNRESTRICTED: AccessEnvelope = { reachable: true, methods: null, actionIds: null, actionsBound: false };
+const UNREACHABLE: AccessEnvelope = { reachable: false, methods: [], actionIds: [], actionsBound: false };
+
+/** Whether `rule` applies to `conn`: by its key, or by its app's definition id. */
+function ruleApplies(rule: KeyAccessRule, conn: Connection): boolean {
+  switch (rule.type) {
+    case "connection":
+      return rule.connectionKey === conn.key;
+    case "connectionDefinition":
+      return rule.connectionDefinitionId === conn.connector;
+  }
+}
 
 /**
  * What One lets the key do on one connection, read off `GET /v1/access/me` as
  * One's checker reads it: no document is unrestricted, `rules: null` reaches
- * every connection under the top-level `methods`, and otherwise only a named
- * connection is reachable, its rule's `methods` winning over the top-level ones.
+ * every connection under the top-level `methods`, and otherwise only a
+ * connection a rule names, directly or by its app, is reachable, that rule's
+ * `methods` winning over the top-level ones.
  */
-export function serverEnvelope(doc: KeyAccessDocument | null | undefined, connectionKey: string): AccessEnvelope {
+export function serverEnvelope(doc: KeyAccessDocument | null | undefined, conn: Connection): AccessEnvelope {
   if (!doc) return UNRESTRICTED;
-  if (doc.rules === null) return { reachable: true, methods: doc.methods, actionIds: null };
-  const rule = doc.rules.find((r) => r.connectionKey === connectionKey);
+  if (doc.rules === null) return { reachable: true, methods: doc.methods, actionIds: null, actionsBound: false };
+  const rule = doc.rules.find((r) => ruleApplies(r, conn));
   if (!rule) return UNREACHABLE;
-  return { reachable: true, methods: rule.methods ?? doc.methods, actionIds: rule.actionIds ?? null };
+  return {
+    reachable: true,
+    methods: rule.methods ?? doc.methods,
+    actionIds: rule.actionIds ?? null,
+    actionsBound: rule.actionIds !== undefined,
+  };
 }
 
 /** What this server's own settings allow on one connection. */
@@ -401,6 +423,7 @@ export function localEnvelope(
     reachable: true,
     methods: PERMISSION_METHODS[permissions],
     actionIds: actionIds.includes("*") ? null : actionIds,
+    actionsBound: false,
   };
 }
 
@@ -411,13 +434,18 @@ function intersectList(a: string[] | null, b: string[] | null, fold: (x: string)
   return a.filter((x) => other.has(fold(x)));
 }
 
-/** What both allow: One enforces one envelope and this server the other. */
+/**
+ * What both allow: One enforces one envelope and this server the other. The
+ * actions stay bound when either side's list binds them, since what is left
+ * is drawn from that list.
+ */
 export function intersectEnvelopes(a: AccessEnvelope, b: AccessEnvelope): AccessEnvelope {
   if (!a.reachable || !b.reachable) return UNREACHABLE;
   return {
     reachable: true,
     methods: intersectList(a.methods, b.methods, (m) => m.toUpperCase()),
     actionIds: intersectList(a.actionIds, b.actionIds, (id) => id),
+    actionsBound: (a.actionIds !== null && a.actionsBound) || (b.actionIds !== null && b.actionsBound),
   };
 }
 
@@ -446,10 +474,11 @@ function methodsAccess(methods: string[]): ConnectionAccess {
 
 /**
  * The listing shape for one connection's envelope. An action list keeps each
- * action's `access` and drops the ones this server's permission level refuses,
- * judged by that `access` as `execute_one_action` judges them; One's own
- * methods do not filter it, since One checks an action by its level too.
- * `unresolved` names the ids that could not be resolved at all.
+ * action's `access` and drops the ones this server's permission level or the
+ * envelope's methods refuse, judged by that `access` as `execute_one_action`
+ * and One judge them. An action named only by this server's settings must
+ * also belong to the connection's platform. `unresolved` names the ids that
+ * could not be resolved at all.
  */
 export function envelopeToAccess(
   envelope: AccessEnvelope,
@@ -461,9 +490,17 @@ export function envelopeToAccess(
     return { access: { policy: "actions", actions: [] }, unresolved: [] };
   }
   if (envelope.actionIds !== null) {
+    const levels = envelope.methods === null ? null : new Set(envelope.methods.map(levelOfMethod));
     const actions = envelope.actionIds.flatMap((id) => {
       const hit = resolved.find((a) => a.actionId === id);
-      if (!hit || hit.platform !== platform || !isAccessAllowed(hit.access, permissions)) return [];
+      if (
+        !hit ||
+        (!envelope.actionsBound && hit.platform !== platform) ||
+        !isAccessAllowed(hit.access, permissions) ||
+        (levels !== null && !(hit.access && levels.has(hit.access)))
+      ) {
+        return [];
+      }
       return [{ actionId: hit.actionId, title: hit.title, method: hit.method, ...(hit.access ? { access: hit.access } : {}) }];
     });
     return {
@@ -562,7 +599,7 @@ export function buildIntegrationsResponse(
   const unresolved = new Set<string>();
   const listed = connections.flatMap((conn) => {
     const envelope = intersectEnvelopes(
-      serverEnvelope(access.server, conn.key),
+      serverEnvelope(access.server, conn),
       localEnvelope(access.permissions, access.actionIds, access.connectionKeys, conn.key)
     );
     if (!conn.active || !envelope.reachable) return [];

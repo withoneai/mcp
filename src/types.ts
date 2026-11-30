@@ -43,6 +43,8 @@ export interface ConnectionDefinition {
 export interface Connection {
   key: string;
   platform: string;
+  /** The app's connection definition id, which a per-app key rule matches on. */
+  connector?: string;
   tags: string[];
   active: boolean;
 }
@@ -90,13 +92,20 @@ export interface ResolvedAllowedAction extends GrantedAction {
   platform: string;
 }
 
-/** One connection a key's access names, as `GET /v1/access/me` reports it. */
-export interface KeyAccessRule {
-  type: "connection";
-  connectionKey: string;
-  /** Overrides the document's `methods` on this connection. */
+/**
+ * Where one rule of a key's access applies, as `GET /v1/access/me` reports it:
+ * a connection, or, on a key a link invitation minted, an app and every
+ * connection of it.
+ */
+export type KeyAccessRule =
+  | ({ type: "connection"; connectionKey: string } & KeyAccessRuleLimits)
+  | ({ type: "connectionDefinition"; connectionDefinitionId: string } & KeyAccessRuleLimits);
+
+/** What one rule narrows where it applies. */
+export interface KeyAccessRuleLimits {
+  /** Overrides the document's `methods` there. */
   methods?: string[];
-  /** Narrows this connection to these actions. */
+  /** Narrows it to these actions. */
   actionIds?: string[];
 }
 
