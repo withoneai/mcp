@@ -7,7 +7,7 @@
  * @author One
  */
 
-import { ActionAccess, PaginatedResponse, PermissionLevel, ConnectionAccess, ResolvedAllowedAction, Connection, ConnectionDefinition, ListIntegrationsResponse } from './types.js';
+import { AccessLevel, ActionAccess, PaginatedResponse, PermissionLevel, ConnectionAccess, ResolvedAllowedAction, Connection, ConnectionDefinition, KeyAccessDocument, ListIntegrationsResponse, ViewerAccessLevel } from './types.js';
 import axios, { AxiosResponse } from 'axios';
 import { ToolError } from './tool-error.js';
 import {
@@ -355,61 +355,235 @@ export function isActionAllowed(
   return allowedActionIds.includes("*") || allowedActionIds.includes(actionId);
 }
 
+/** The HTTP methods a permission level stands for; `null` is every method. */
+const PERMISSION_METHODS: Record<PermissionLevel, string[] | null> = {
+  read: ["GET"],
+  write: ["GET", "POST", "PUT", "PATCH"],
+  admin: null,
+};
+
 /**
- * What the current access config lets the agent run on a connection of
- * `platform`, so `list_one_integrations` can surface it without a search.
- * Mirrors the One core `resolve_connection_access` precedence:
- * an action allowlist wins (report the enumerated actions on this platform),
- * else a non-`admin` permission level reports its access levels, else full.
- * `resolvedAllowed` is the allowlisted actions already resolved to their
- * metadata and filtered by the permission level.
+ * What one connection allows: `null` is unrestricted on that axis and `[]`
+ * allows nothing. `reachable: false` means nothing runs there at all.
  */
-export function computeConnectionAccess(
-  platform: string,
+export interface AccessEnvelope {
+  reachable: boolean;
+  methods: string[] | null;
+  actionIds: string[] | null;
+}
+
+const UNRESTRICTED: AccessEnvelope = { reachable: true, methods: null, actionIds: null };
+const UNREACHABLE: AccessEnvelope = { reachable: false, methods: [], actionIds: [] };
+
+/**
+ * What One lets the key do on one connection, read off `GET /v1/access/me` as
+ * One's checker reads it: no document is unrestricted, `rules: null` reaches
+ * every connection under the top-level `methods`, and otherwise only a named
+ * connection is reachable, its rule's `methods` winning over the top-level ones.
+ */
+export function serverEnvelope(doc: KeyAccessDocument | null | undefined, connectionKey: string): AccessEnvelope {
+  if (!doc) return UNRESTRICTED;
+  if (doc.rules === null) return { reachable: true, methods: doc.methods, actionIds: null };
+  const rule = doc.rules.find((r) => r.connectionKey === connectionKey);
+  if (!rule) return UNREACHABLE;
+  return { reachable: true, methods: rule.methods ?? doc.methods, actionIds: rule.actionIds ?? null };
+}
+
+/** What this server's own settings allow on one connection. */
+export function localEnvelope(
   permissions: PermissionLevel,
-  allowedActionIds: string[],
-  resolvedAllowed: ResolvedAllowedAction[]
-): ConnectionAccess {
-  if (!allowedActionIds.includes("*")) {
-    const actions = resolvedAllowed
-      .filter(a => a.platform === platform)
-      .map(({ actionId, title, method }) => ({ actionId, title, method }));
-    return { policy: "actions", actions };
-  }
+  actionIds: string[],
+  connectionKeys: string[],
+  connectionKey: string
+): AccessEnvelope {
+  if (!connectionKeys.includes("*") && !connectionKeys.includes(connectionKey)) return UNREACHABLE;
+  return {
+    reachable: true,
+    methods: PERMISSION_METHODS[permissions],
+    actionIds: actionIds.includes("*") ? null : actionIds,
+  };
+}
 
-  const levels = PERMISSION_LEVELS[permissions];
-  if (levels !== null) {
-    return { policy: "levels", levels };
-  }
+function intersectList(a: string[] | null, b: string[] | null, fold: (x: string) => string): string[] | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  const other = new Set(b.map(fold));
+  return a.filter((x) => other.has(fold(x)));
+}
 
-  return { policy: "full" };
+/** What both allow: One enforces one envelope and this server the other. */
+export function intersectEnvelopes(a: AccessEnvelope, b: AccessEnvelope): AccessEnvelope {
+  if (!a.reachable || !b.reachable) return UNREACHABLE;
+  return {
+    reachable: true,
+    methods: intersectList(a.methods, b.methods, (m) => m.toUpperCase()),
+    actionIds: intersectList(a.actionIds, b.actionIds, (id) => id),
+  };
+}
+
+const ACTION_LEVELS: ActionAccess[] = ["read", "write", "delete"];
+
+/** The level One reads an HTTP method as; HEAD and the like stand for none. */
+function levelOfMethod(method: string): ActionAccess | null {
+  switch (method.toUpperCase()) {
+    case "GET":
+      return "read";
+    case "POST":
+    case "PUT":
+    case "PATCH":
+      return "write";
+    case "DELETE":
+      return "delete";
+    default:
+      return null;
+  }
+}
+
+function methodsAccess(methods: string[]): ConnectionAccess {
+  const levels = new Set(methods.map(levelOfMethod));
+  return { policy: "methods", methods, access: ACTION_LEVELS.filter((l) => levels.has(l)) };
 }
 
 /**
- * Builds the `list_one_integrations` response: the user's active connections,
- * each with the access the current config confers. Access is only defined per
- * connection, so unconnected platforms are left out unless `available` is
- * passed (knowledge/code-gen mode, where an agent may write code against a
- * platform the user has not connected yet and needs its kebab-case name).
+ * The listing shape for one connection's envelope. An action list keeps each
+ * action's `access` and drops the ones this server's permission level refuses,
+ * judged by that `access` as `execute_one_action` judges them; One's own
+ * methods do not filter it, since One checks an action by its level too.
+ * `unresolved` names the ids that could not be resolved at all.
+ */
+export function envelopeToAccess(
+  envelope: AccessEnvelope,
+  platform: string,
+  resolved: ResolvedAllowedAction[],
+  permissions: PermissionLevel
+): { access: ConnectionAccess; unresolved: string[] } {
+  if (!envelope.reachable || (envelope.methods !== null && envelope.methods.length === 0)) {
+    return { access: { policy: "actions", actions: [] }, unresolved: [] };
+  }
+  if (envelope.actionIds !== null) {
+    const actions = envelope.actionIds.flatMap((id) => {
+      const hit = resolved.find((a) => a.actionId === id);
+      if (!hit || hit.platform !== platform || !isAccessAllowed(hit.access, permissions)) return [];
+      return [{ actionId: hit.actionId, title: hit.title, method: hit.method, ...(hit.access ? { access: hit.access } : {}) }];
+    });
+    return {
+      access: { policy: "actions", actions },
+      unresolved: envelope.actionIds.filter((id) => !resolved.some((a) => a.actionId === id)),
+    };
+  }
+  if (envelope.methods !== null) {
+    return { access: methodsAccess(envelope.methods.map((m) => m.toUpperCase())), unresolved: [] };
+  }
+  return { access: { policy: "full" }, unresolved: [] };
+}
+
+/** The name for a set of levels; a set no name covers is custom. */
+function levelOfSet(levels: Set<ActionAccess>): AccessLevel {
+  switch (ACTION_LEVELS.filter((l) => levels.has(l)).join(",")) {
+    case "":
+      return "none";
+    case "read":
+      return "read-only";
+    case "write":
+      return "write-only";
+    case "read,write":
+      return "read-write";
+    case "read,write,delete":
+      return "full";
+    default:
+      return "custom";
+  }
+}
+
+/** The consent page's name for an access, judged by level as One judges it. */
+export function accessLevel(access: ConnectionAccess): AccessLevel {
+  switch (access.policy) {
+    case "full":
+      return "full";
+    case "methods":
+      return levelOfSet(new Set(access.access));
+    case "actions":
+      return access.actions.length === 0 ? "none" : "custom";
+  }
+}
+
+const VIEWER_LEVELS: Record<ViewerAccessLevel, ActionAccess[] | null> = {
+  none: [],
+  read: ["read"],
+  write: ["write"],
+  read_write: ["read", "write"],
+  full: ["read", "write", "delete"],
+  custom: null,
+};
+
+/**
+ * What a call through the connection may really do: the key's access held to
+ * the person's own level, as One holds it. An action list or a custom share
+ * names actions a level cannot, so either stays custom unless the other is none.
+ */
+export function heldLevel(access: ConnectionAccess, viewer: ViewerAccessLevel | undefined): AccessLevel {
+  const own = accessLevel(access);
+  if (!viewer || viewer === "full" || own === "none") return own;
+  const allowed = VIEWER_LEVELS[viewer];
+  if (allowed?.length === 0) return "none";
+  if (allowed === null || access.policy === "actions") return "custom";
+  const keyLevels = access.policy === "full" ? ACTION_LEVELS : access.access;
+  return levelOfSet(new Set(keyLevels.filter((l) => allowed.includes(l))));
+}
+
+/** What the agent is told when One did not report the key's access. */
+export const LOCAL_ACCESS_HINT =
+  "One did not report this key's access, so each `access` shows only this server's own settings; One may allow less. Check the key in the One dashboard under API keys.";
+
+/**
+ * Builds the `list_one_integrations` response: the user's active connections
+ * One lets the key reach, each with the access One and this server's settings
+ * leave together, and the person's own level when One reports it.
+ * Unconnected platforms are left out unless `available` is passed
+ * (knowledge/code-gen mode, where code may target a platform not connected yet).
  * @param connections - The user's connections
- * @param access - The access config: permission level, action allowlist, and
- *   the allowlist already resolved to action metadata
+ * @param access - This server's settings, the key's access document
+ *   (`undefined` when One did not report it), every named action id resolved,
+ *   and the person's level per connection key
  * @param available - Connection definitions to list as available platforms
  */
 export function buildIntegrationsResponse(
   connections: Connection[],
-  access: { permissions: PermissionLevel; actionIds: string[]; resolvedAllowed: ResolvedAllowedAction[] },
+  access: {
+    permissions: PermissionLevel;
+    actionIds: string[];
+    connectionKeys: string[];
+    server: KeyAccessDocument | null | undefined;
+    resolved: ResolvedAllowedAction[];
+    viewerLevels: Map<string, ViewerAccessLevel>;
+  },
   available?: ConnectionDefinition[]
 ): ListIntegrationsResponse {
-  const active = connections.filter((conn) => conn.active);
-  const response: ListIntegrationsResponse = {
-    connections: active.map((conn) => ({
+  const unresolved = new Set<string>();
+  const listed = connections.flatMap((conn) => {
+    const envelope = intersectEnvelopes(
+      serverEnvelope(access.server, conn.key),
+      localEnvelope(access.permissions, access.actionIds, access.connectionKeys, conn.key)
+    );
+    if (!conn.active || !envelope.reachable) return [];
+    const resolved = envelopeToAccess(envelope, conn.platform, access.resolved, access.permissions);
+    resolved.unresolved.forEach((id) => unresolved.add(id));
+    const viewer = access.viewerLevels.get(conn.key);
+    return [{
       platform: conn.platform,
       key: conn.key,
       tags: conn.tags ?? [],
-      access: computeConnectionAccess(conn.platform, access.permissions, access.actionIds, access.resolvedAllowed),
-    })),
-    summary: { connectedCount: active.length },
+      access: { ...resolved.access, level: accessLevel(resolved.access) },
+      ...(viewer ? { viewerAccessLevel: viewer, effectiveLevel: heldLevel(resolved.access, viewer) } : {}),
+    }];
+  });
+
+  const response: ListIntegrationsResponse = {
+    connections: listed,
+    accessSource: access.server === undefined ? "local" : "server",
+    ...(unresolved.size > 0 ? { unresolvedActionIds: [...unresolved] } : {}),
+    ...(access.server === undefined ? { accessHint: LOCAL_ACCESS_HINT } : {}),
+    summary: { connectedCount: listed.length },
   };
 
   if (available) {
