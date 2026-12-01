@@ -117,7 +117,10 @@ const initializeOne = async () => {
   initializationPromise = (async () => {
     try {
       await oneClient.initialize();
-      oneInitialized = true;
+      oneInitialized = oneClient.isClientInitialized();
+      // Every caller waiting on this attempt shares its failure; the next
+      // caller starts a new one.
+      if (!oneInitialized) initializationPromise = null;
     } catch (error) {
       console.error("Failed to initialize One client:", error);
       initializationPromise = null;
@@ -141,6 +144,9 @@ server.registerTool(
   async (args: z.infer<typeof listOneIntegrationsZodSchema>) => {
     if (NODE_REFUSAL) return toolErrorResult(new ToolError(NODE_REFUSAL));
     await initializeOne();
+    // A list One did not return is not an empty one.
+    const unavailable = oneClient.connectionsLoadFailure();
+    if (unavailable) return toolErrorResult(unavailable);
     return await handleGetIntegrations(args as ListOneIntegrationsArgs);
   }
 );
@@ -151,6 +157,9 @@ server.registerTool(
   async (args: z.infer<typeof findOneActionsZodSchema>) => {
     if (NODE_REFUSAL) return toolErrorResult(new ToolError(NODE_REFUSAL));
     await initializeOne();
+    // Scoped connection keys narrow find to the loaded connections' platforms.
+    const unavailable = ONE_CONNECTION_KEYS.includes("*") ? null : oneClient.connectionsLoadFailure();
+    if (unavailable) return toolErrorResult(unavailable);
     return await handleFindOneActions(args as FindOneActionsArgs);
   }
 );

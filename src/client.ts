@@ -93,6 +93,7 @@ export class OneClient {
   private connections: Connection[] = [];
   private connectors: ConnectionDefinition[] = [];
   private isInitialized = false;
+  private connectionsLoadError: unknown;
   // Short-lived cache of fetched action details, keyed by action ID. The
   // knowledge digest and a follow-up section/toc/full call both need the same
   // document, so this lets the follow-up reuse it instead of re-fetching.
@@ -124,8 +125,11 @@ export class OneClient {
   }
 
   /**
-   * Initializes the client by fetching connections and available connectors
-   * @throws {Error} If initialization fails completely
+   * Initializes the client by fetching connections and available connectors.
+   * Only a connections list One returned completes it: after a failed load the
+   * client stays uninitialized, {@link connectionsLoadFailure} says why, and
+   * the next call loads the list again, so a passing outage is not reported as
+   * a user with no connections for the rest of the process.
    */
   async initialize(): Promise<void> {
     if (this.isInitialized) {
@@ -141,7 +145,6 @@ export class OneClient {
 
     if (connectionsResult.status === 'rejected') {
       console.error("Failed to fetch connections:", describeError(connectionsResult.reason));
-      this.connections = [];
     }
 
     if (connectorsResult.status === 'rejected') {
@@ -149,7 +152,17 @@ export class OneClient {
       this.connectors = [];
     }
 
-    this.isInitialized = true;
+    this.connectionsLoadError = connectionsResult.status === 'rejected' ? connectionsResult.reason : undefined;
+    this.isInitialized = connectionsResult.status === 'fulfilled';
+  }
+
+  /**
+   * Why the last {@link initialize} could not load the connections, as the
+   * tool error an agent reads, or `null` once they are loaded.
+   */
+  connectionsLoadFailure(): ToolError | null {
+    if (this.isInitialized) return null;
+    return oneApiError("Could not load the user's connections", this.connectionsLoadError);
   }
 
   /**
@@ -193,8 +206,9 @@ export class OneClient {
         Object.keys(additionalParams).length > 0 ? additionalParams : undefined
       );
     } catch (error) {
+      // The list is left as it was: another load may have filled it since this
+      // one started, and a failure must not replace it.
       console.error("Failed to fetch connections:", describeError(error));
-      this.connections = [];
       throw error;
     }
   }
@@ -541,11 +555,9 @@ export class OneClient {
     const isLoaded = () => this.connections.some((c) => c.key === connectionKey);
     if (isLoaded()) return;
 
-    const loaded = this.connections;
     try {
       await this.fetchConnections();
     } catch (error) {
-      this.connections = loaded;
       throw oneApiError('Could not confirm this connection is available to this server', error);
     }
 
