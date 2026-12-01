@@ -26,6 +26,7 @@ import {
   isAccessAllowed,
   isActionAllowed,
   buildIntegrationsResponse,
+  describeError,
 } from './helpers.js';
 import { findOneActions } from './find.js';
 import { ToolError, toolErrorResult } from './tool-error.js';
@@ -43,7 +44,8 @@ import {
   FindOneActionsArgs,
   ExecuteOneActionArgs,
   ListIntegrationsResponse,
-  PermissionLevel
+  PermissionLevel,
+  ViewerAccessLevel
 } from './types.js';
 import { z } from 'zod';
 import { createRequire } from 'node:module';
@@ -167,11 +169,23 @@ if (!ONE_KNOWLEDGE_AGENT) {
 
 async function handleGetIntegrations(args: ListOneIntegrationsArgs) {
   try {
-    // Resolve the action allowlist to per-platform metadata (filtered by the
-    // permission level) once, so each connection can report the exact
-    // actions it may run. Only needed when an action allowlist is set.
-    const resolvedAllowed = (await oneClient.resolveAllowedActions(ONE_ACTION_IDS))
-      .filter(action => isAccessAllowed(action.access, ONE_PERMISSIONS));
+    // One's answer for the key is the ceiling and this server's settings narrow
+    // it. When One does not answer, the settings are the only source and the
+    // response says so; with no viewer levels the listing omits them.
+    const [server, viewerLevels] = await Promise.all([
+      oneClient.getOwnAccess().catch((error): undefined => {
+        console.error("Failed to read this key's access:", describeError(error));
+        return undefined;
+      }),
+      oneClient.listViewerLevels().catch((error) => {
+        console.error("Failed to read the viewer's access levels:", describeError(error));
+        return new Map<string, ViewerAccessLevel>();
+      }),
+    ]);
+
+    const namedActionIds = new Set(ONE_ACTION_IDS.includes("*") ? [] : ONE_ACTION_IDS);
+    for (const rule of server?.rules ?? []) for (const id of rule.actionIds ?? []) namedActionIds.add(id);
+    const resolved = await oneClient.resolveActions([...namedActionIds]);
 
     // Execute mode lists only connections: every connection carries its
     // access, and the full catalog (1000+ platforms) would sit in the agent's
@@ -181,7 +195,14 @@ async function handleGetIntegrations(args: ListOneIntegrationsArgs) {
     const includeAvailable = ONE_KNOWLEDGE_AGENT && ONE_CONNECTION_KEYS.includes("*");
     const structuredResponse: ListIntegrationsResponse = buildIntegrationsResponse(
       oneClient.getUserConnections(),
-      { permissions: ONE_PERMISSIONS, actionIds: ONE_ACTION_IDS, resolvedAllowed },
+      {
+        permissions: ONE_PERMISSIONS,
+        actionIds: ONE_ACTION_IDS,
+        connectionKeys: ONE_CONNECTION_KEYS,
+        server,
+        resolved,
+        viewerLevels,
+      },
       includeAvailable ? oneClient.getAvailableConnectors() : undefined
     );
 

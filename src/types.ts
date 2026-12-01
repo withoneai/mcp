@@ -43,6 +43,8 @@ export interface ConnectionDefinition {
 export interface Connection {
   key: string;
   platform: string;
+  /** The app's connection definition id, which a per-app key rule matches on. */
+  connector?: string;
   tags: string[];
   active: boolean;
 }
@@ -70,30 +72,57 @@ export interface GrantedAction {
   actionId: string;
   title: string;
   method: string;
+  access?: ActionAccess;
 }
 
 /**
- * What the current access config lets the agent run on one connection, so
- * `list_one_integrations` can answer "what can I do here" without a search.
- * Follows the One core `ConnectionAccess` shape (`policy` discriminant), with
- * `levels` here in place of core's `methods`:
+ * What the agent may run on one connection, in the One core `ConnectionAccess`
+ * shape the remote MCP and the CLI report:
  * - `full`: every action on the connection.
- * - `levels`: only actions classified at one of these access levels.
+ * - `methods`: only these HTTP methods, with the access levels they stand for.
  * - `actions`: only these specific actions.
  */
 export type ConnectionAccess =
   | { policy: "full" }
-  | { policy: "levels"; levels: ActionAccess[] }
+  | { policy: "methods"; methods: string[]; access: ActionAccess[] }
   | { policy: "actions"; actions: GrantedAction[] };
 
-/**
- * An allowed action id resolved to its metadata, including the platform it
- * belongs to so it can be bucketed onto the matching connection.
- */
+/** An action id resolved to its metadata, with the platform it belongs to. */
 export interface ResolvedAllowedAction extends GrantedAction {
-  access?: ActionAccess;
   platform: string;
 }
+
+/**
+ * Where one rule of a key's access applies, as `GET /v1/access/me` reports it:
+ * a connection, or, on a key a link invitation minted, an app and every
+ * connection of it.
+ */
+export type KeyAccessRule =
+  | ({ type: "connection"; connectionKey: string } & KeyAccessRuleLimits)
+  | ({ type: "connectionDefinition"; connectionDefinitionId: string } & KeyAccessRuleLimits);
+
+/** What one rule narrows where it applies. */
+export interface KeyAccessRuleLimits {
+  /** Overrides the document's `methods` there. */
+  methods?: string[];
+  /** Narrows it to these actions. */
+  actionIds?: string[];
+}
+
+/**
+ * The key's access as One enforces it. `rules: null` reaches every connection
+ * and `[]` none; `methods: null` allows every method.
+ */
+export interface KeyAccessDocument {
+  methods: string[] | null;
+  rules: KeyAccessRule[] | null;
+}
+
+/** The person's own level on a connection, from their share or App Controls. */
+export type ViewerAccessLevel = "none" | "read" | "write" | "read_write" | "full" | "custom";
+
+/** The consent page's name for what a connection allows. */
+export type AccessLevel = "full" | "read-write" | "read-only" | "write-only" | "custom" | "none";
 
 /**
  * Arguments for list_one_integrations tool
@@ -168,8 +197,17 @@ export interface ListIntegrationsResponse {
     platform: string;
     key: string;
     tags: string[];
-    access: ConnectionAccess;
+    access: ConnectionAccess & { level: AccessLevel };
+    /** Absent when One does not report the person's level. */
+    viewerAccessLevel?: ViewerAccessLevel;
+    /** What a call may really do: `access` held to `viewerAccessLevel`. */
+    effectiveLevel?: AccessLevel;
   }>;
+  /** `server` when One reported the key's access, `local` when only this server's settings shaped it. */
+  accessSource: "server" | "local";
+  /** Allowlisted action ids that could not be resolved, so none is dropped silently. */
+  unresolvedActionIds?: string[];
+  accessHint?: string;
   /** Only in knowledge/code-gen mode (ONE_KNOWLEDGE_AGENT). */
   availablePlatforms?: Array<{
     platform: string;

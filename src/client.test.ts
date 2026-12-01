@@ -358,6 +358,87 @@ describe('a failed paginated fetch', () => {
   });
 });
 
+describe("reading the key's access and the viewer's levels", () => {
+  let server: http.Server;
+  let base = '';
+  let routes: Record<string, { status: number; body: unknown }> = {};
+  let paths: string[] = [];
+
+  before(async () => {
+    server = http.createServer((req, res) => {
+      const url = new URL(req.url ?? '', 'http://x');
+      paths.push(`${url.pathname}?page=${url.searchParams.get('page') ?? ''}`);
+      const route = routes[`${url.pathname}?page=${url.searchParams.get('page') ?? ''}`] ?? routes[url.pathname] ?? { status: 404, body: { message: 'not found' } };
+      res.writeHead(route.status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(route.body));
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+    base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  });
+
+  after(() => {
+    server.close();
+  });
+
+  beforeEach(() => {
+    routes = {};
+    paths = [];
+  });
+
+  const quietly = async <T>(run: () => Promise<T>): Promise<T> => {
+    const original = console.error;
+    console.error = () => {};
+    try {
+      return await run();
+    } finally {
+      console.error = original;
+    }
+  };
+
+  it('reads an unrestricted key as null', async () => {
+    routes['/v1/access/me'] = { status: 200, body: null };
+    assert.equal(await new OneClient(SECRET, base).getOwnAccess(), null);
+  });
+
+  it("reads a key's rules, filling what One leaves out", async () => {
+    routes['/v1/access/me'] = { status: 200, body: { rules: [{ type: 'connection', connectionKey: 'k', actionIds: ['a'] }] } };
+    assert.deepEqual(await new OneClient(SECRET, base).getOwnAccess(), {
+      methods: null,
+      rules: [{ type: 'connection', connectionKey: 'k', actionIds: ['a'] }],
+    });
+  });
+
+  it('refuses an answer that is not an access document, and a backend without the route', async () => {
+    routes['/v1/access/me'] = { status: 200, body: { hello: 'world' } };
+    await assert.rejects(new OneClient(SECRET, base).getOwnAccess());
+    routes = {};
+    await assert.rejects(new OneClient(SECRET, base).getOwnAccess());
+  });
+
+  it("collects the viewer's level from every page, skipping rows without one", async () => {
+    routes['/v1/connections?page=1'] = { status: 200, body: { rows: [{ key: 'a', viewerAccessLevel: 'read' }, { key: 'b' }], total: 3 } };
+    routes['/v1/connections?page=2'] = { status: 200, body: { rows: [{ key: 'c', viewerAccessLevel: 'none' }], total: 3 } };
+    const levels = await new OneClient(SECRET, base).listViewerLevels();
+    assert.deepEqual([...levels], [['a', 'read'], ['c', 'none']]);
+    assert.deepEqual(paths, ['/v1/connections?page=1', '/v1/connections?page=2']);
+  });
+
+  it('resolves each action id through the details cache, skipping ids that fail', async () => {
+    routes['/v1/knowledge'] = {
+      status: 200,
+      body: { rows: [{ _id: 'act_1', title: 'Send', method: 'POST', path: '/send', access: 'write', connectionPlatform: 'gmail' }] },
+    };
+    const client = new OneClient(SECRET, base);
+    const resolved = await client.resolveActions(['act_1']);
+    assert.deepEqual(resolved, [{ actionId: 'act_1', title: 'Send', method: 'POST', access: 'write', platform: 'gmail' }]);
+    await client.resolveActions(['act_1']);
+    assert.equal(paths.length, 1, 'the second listing reads the cache');
+
+    routes = {};
+    assert.deepEqual(await quietly(() => new OneClient(SECRET, base).resolveActions(['act_missing'])), []);
+  });
+});
+
 describe('answeredByPlatform', () => {
   it('reads a renamed upstream header, in any casing, as the platform answering', () => {
     assert.equal(answeredByPlatform({ 'x-passthrough-content-type': 'application/json' }), true);

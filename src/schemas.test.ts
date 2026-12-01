@@ -27,7 +27,7 @@ async function connect(execute: () => object) {
   const server = new McpServer({ name: 'test', version: '0.0.0' });
   server.registerTool('list_one_integrations', listOneIntegrationsToolConfig, async () => ({
     content: [],
-    structuredContent: { connections: [], summary: { connectedCount: 0 } },
+    structuredContent: { connections: [], accessSource: 'server', summary: { connectedCount: 0 } },
   }));
   server.registerTool('find_one_actions', findOneActionsToolConfig, async () => ({ content: [] }));
   server.registerTool('execute_one_action', executeOneActionToolConfig, async () => execute() as never);

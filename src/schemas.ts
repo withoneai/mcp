@@ -68,31 +68,48 @@ export const executeOneActionOutputSchema = {
 /**
  * Output schemas for list_one_integrations tool
  */
+const actionAccessSchema = z.enum(["read", "write", "delete"]);
+const accessLevelSchema = z.enum(["full", "read-write", "read-only", "write-only", "custom", "none"]);
+
 const connectionAccessSchema = z.union([
     z.object({
-        policy: z.literal("full")
+        policy: z.literal("full"),
+        level: accessLevelSchema
     }),
     z.object({
-        policy: z.literal("levels"),
-        levels: z.array(z.enum(["read", "write", "delete"]))
+        policy: z.literal("methods"),
+        methods: z.array(z.string()),
+        access: z.array(actionAccessSchema),
+        level: accessLevelSchema
     }),
     z.object({
         policy: z.literal("actions"),
         actions: z.array(z.object({
             actionId: z.string(),
             title: z.string(),
-            method: z.string()
-        }))
+            method: z.string(),
+            access: actionAccessSchema.optional()
+        })),
+        level: accessLevelSchema
     })
-]).describe("What the access config lets you run on this connection: `full`, the access `levels` you may run (`read`, `write`, `delete`), or a specific `actions` list. When `actions`, those are exactly what may run, so no search is needed.");
+]).describe("What the key and this server's settings let you run on this connection: `full`, the HTTP `methods` with the `access` levels they stand for (`read`, `write`, `delete`), or a specific `actions` list, each action with its level. When `actions`, those are exactly what may run, so no search is needed. `level` names it as the consent page does.");
 
 export const listOneIntegrationsOutputSchema = {
     connections: z.array(z.object({
         platform: z.string(),
         key: z.string(),
         tags: z.array(z.string()),
-        access: connectionAccessSchema
-    })).describe("Array of user's active connections, each with the access the current config confers"),
+        access: connectionAccessSchema,
+        viewerAccessLevel: z.enum(["none", "read", "write", "read_write", "full", "custom"]).optional()
+            .describe("The most the user may do through this connection, as their share or their organization's App Controls hold them."),
+        effectiveLevel: accessLevelSchema.optional()
+            .describe("What a call here may really do: `access` held to `viewerAccessLevel`.")
+    })).describe("The user's active connections the key reaches, each with the access it confers"),
+    accessSource: z.enum(["server", "local"])
+        .describe("`server` when One reported the key's access; `local` when only this server's settings shaped `access`, so One may allow less."),
+    unresolvedActionIds: z.array(z.string()).optional()
+        .describe("Allowed action ids that could not be looked up, so they are missing from `actions`."),
+    accessHint: z.string().optional(),
     availablePlatforms: z.array(z.object({
         platform: z.string(),
         name: z.string(),
@@ -120,7 +137,7 @@ const READ_ONLY_ANNOTATIONS = {
  */
 export const listOneIntegrationsToolConfig = {
     title: "List One Integrations",
-    description: "List the platforms the user has connected on One. ALWAYS call this tool first in any workflow. Each connection has the kebab-case `platform` name (e.g., 'ship-station', 'shopify') and the `key` (the connectionKey for execute_one_action) you'll need for subsequent tool calls. Each connection carries an `access` field describing what you may run on it: `full`, a set of allowed access `levels` (`read`, `write`, `delete`), or a specific list of `actions` (each with `actionId`, `title`, `method`). When a connection is action-scoped, its `actions` are exactly what may run, so you need not search.",
+    description: "List the platforms the user has connected on One. ALWAYS call this tool first in any workflow. Each connection has the kebab-case `platform` name (e.g., 'ship-station', 'shopify') and the `key` (the connectionKey for execute_one_action) you'll need for subsequent tool calls. Each connection carries an `access` field describing what the key lets you run on it: `full`, `methods` with the `access` levels they stand for (`read`, `write`, `delete`), or a specific list of `actions` (each with `actionId`, `title`, `method`, `access`). A call is judged by the action's level, so a POST search runs under `read`. When a connection is action-scoped, its `actions` are exactly what may run, so you need not search. When One reports it, `viewerAccessLevel` is the most the user may do through the connection and `effectiveLevel` what a call may really do once both apply: `none` runs nothing, and `custom` runs only the actions the user's share or their organization's App Controls list.",
     inputSchema: listOneIntegrationsInputSchema,
     outputSchema: listOneIntegrationsOutputSchema,
     annotations: READ_ONLY_ANNOTATIONS

@@ -18,7 +18,9 @@ import {
   ExecutePassthroughResponse,
   FindIntent,
   FoundActions,
-  ResolvedAllowedAction
+  KeyAccessDocument,
+  ResolvedAllowedAction,
+  ViewerAccessLevel
 } from './types.js';
 import { callerHeaders, FindCaller } from './caller.js';
 import { describeError, fetchPaginatedData, replacePathVariables, summarizeErrorData } from './helpers.js';
@@ -91,7 +93,6 @@ export class OneClient {
   private connections: Connection[] = [];
   private connectors: ConnectionDefinition[] = [];
   private isInitialized = false;
-  private allowedActionsCache: ResolvedAllowedAction[] | null = null;
   // Short-lived cache of fetched action details, keyed by action ID. The
   // knowledge digest and a follow-up section/toc/full call both need the same
   // document, so this lets the follow-up reuse it instead of re-fetching.
@@ -293,23 +294,15 @@ export class OneClient {
   }
 
   /**
-   * Resolves an allowlist of action ids to their metadata (title, method, and
-   * owning platform), so `list_one_integrations` can report each connection's
-   * enumerated actions. `"*"` (unrestricted) resolves to an empty list — there
-   * is no allowlist to enumerate. Ids that fail to resolve or carry no platform
-   * are skipped rather than failing the whole call. The result is cached: the
-   * allowlist is fixed for the process lifetime.
-   * @param actionIds - The configured `ONE_ACTION_IDS` allowlist
-   * @returns Resolved metadata for every enumerable allowed action
+   * Resolves action ids to their metadata (title, method, access and owning
+   * platform), so `list_one_integrations` can report each connection's
+   * enumerated actions. Ids that fail to resolve or carry no platform are
+   * skipped rather than failing the whole call; lookups share the action
+   * details cache.
+   * @param actionIds - Every action id this server's settings or the key's access names
+   * @returns Resolved metadata for every id that resolved
    */
-  async resolveAllowedActions(actionIds: string[]): Promise<ResolvedAllowedAction[]> {
-    if (actionIds.includes("*")) {
-      return [];
-    }
-    if (this.allowedActionsCache) {
-      return this.allowedActionsCache;
-    }
-
+  async resolveActions(actionIds: string[]): Promise<ResolvedAllowedAction[]> {
     const resolved = await Promise.all(
       actionIds.map(async (actionId): Promise<ResolvedAllowedAction | null> => {
         try {
@@ -331,8 +324,38 @@ export class OneClient {
       })
     );
 
-    this.allowedActionsCache = resolved.filter((a): a is ResolvedAllowedAction => a !== null);
-    return this.allowedActionsCache;
+    return resolved.filter((a): a is ResolvedAllowedAction => a !== null);
+  }
+
+  /**
+   * The key's own access as One enforces it (`GET /v1/access/me`), `null` for
+   * a key with no restrictions.
+   * @throws When One does not answer it, as an older backend without the route does
+   */
+  async getOwnAccess(): Promise<KeyAccessDocument | null> {
+    const response: AxiosResponse<unknown> = await axios.get(`${this.baseUrl}/v1/access/me`, {
+      headers: this.generateHeaders(),
+    });
+    const body = response.data;
+    if (body === null) return null;
+    if (typeof body !== 'object' || !('rules' in body || 'methods' in body)) {
+      throw new Error('Unexpected answer from /v1/access/me');
+    }
+    const doc = body as Partial<KeyAccessDocument>;
+    return { methods: doc.methods ?? null, rules: doc.rules ?? null };
+  }
+
+  /**
+   * The person's own level on each connection key (`GET /v1/connections`, the
+   * route that carries `viewerAccessLevel`). Empty from an older backend that
+   * sends none.
+   */
+  async listViewerLevels(): Promise<Map<string, ViewerAccessLevel>> {
+    const rows = await fetchPaginatedData<{ key: string; viewerAccessLevel?: ViewerAccessLevel }>(
+      `${this.baseUrl}/v1/connections`,
+      this.generateHeaders()
+    );
+    return new Map(rows.flatMap((row) => (row.viewerAccessLevel ? [[row.key, row.viewerAccessLevel] as const] : [])));
   }
 
   /**

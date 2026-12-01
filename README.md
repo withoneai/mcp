@@ -229,13 +229,15 @@ Scope the local server with environment variables in place of a consent&nbsp;scr
 
 An invalid `ONE_PERMISSIONS` or `ONE_APPROVAL` stops the server at startup. With no variables set beyond the key, the server has full access and all three&nbsp;tools.
 
-Whatever you set is reported back to the agent. `list_one_integrations` stamps each connection with an `access`&nbsp;field.
+These variables narrow what the API key already allows. `list_one_integrations` reads the key's access from One, lists only the connections it reaches, and stamps each with an `access` field: what the key and these variables leave&nbsp;together.
 
 | `access` | When |
 |----------|------|
-| `{ "policy": "full" }` | No action allowlist and `ONE_PERMISSIONS=admin`. Every action is&nbsp;runnable |
-| `{ "policy": "levels", "levels": ["read"] }` | `ONE_PERMISSIONS` is `read` or `write`. Only actions at these levels are&nbsp;runnable |
-| `{ "policy": "actions", "actions": [...] }` | `ONE_ACTION_IDS` is set. Exactly these actions are runnable, and no search is&nbsp;needed |
+| `{ "policy": "full" }` | Neither the key nor the variables limit the connection. Every action is&nbsp;runnable |
+| `{ "policy": "methods", "methods": ["GET"], "access": ["read"] }` | The key or `ONE_PERMISSIONS` limits the methods. Only actions at these levels are&nbsp;runnable |
+| `{ "policy": "actions", "actions": [...] }` | The key or `ONE_ACTION_IDS` names actions. Exactly these actions are runnable, each with its `access` level, and no search is&nbsp;needed |
+
+Each `access` also carries a `level`, the consent page's name for it (`full`, `read-write`, `read-only`, `write-only`, `custom` or `none`). When One reports it, each connection also has `viewerAccessLevel`, the most your share or your organization's App Controls let you do through it, and `effectiveLevel`, what a call may really do once both apply. When One cannot report the key's access, `accessSource` is `local` and `access` shows only these variables, which One may narrow&nbsp;further.
 
 ### Approval
 
