@@ -239,6 +239,8 @@ These variables narrow what the API key already allows. `list_one_integrations` 
 
 Each `access` also carries a `level`, the consent page's name for it (`full`, `read-write`, `read-only`, `write-only`, `custom` or `none`). When One reports it, each connection also has `viewerAccessLevel`, the most your share or your organization's App Controls let you do through it, and `effectiveLevel`, what a call may really do once both apply. When One cannot report the key's access, `accessSource` is `local` and `access` shows only these variables, which One may narrow&nbsp;further.
 
+Every tool waits on the server's first read of your connections from One. Each page of a list the server reads (your connections, the platform catalog with `ONE_KNOWLEDGE_AGENT`, and the access levels `list_one_integrations` shows) has 30 seconds to arrive in full, so a read of several pages can take longer, and a page that runs out of time fails its read. With `ONE_CONNECTION_KEYS` or `ONE_IDENTITY` set, `execute_one_action` reads your connections again under the same limit before it runs on a key not yet loaded, and sends nothing if that read fails. The action's own request has no such&nbsp;limit.
+
 ### Approval
 
 An agent that has just read an email, a web page or another third-party document can be steered by what it read. With `ONE_APPROVAL` set, the person at the MCP client decides whether a change goes ahead, not the&nbsp;agent.
