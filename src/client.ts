@@ -29,6 +29,9 @@ import { ToolError, oneApiError, oneRefusal } from './tool-error.js';
 /** Header names that only the server may set on an outgoing request. */
 const RESERVED_HEADER_PREFIX = 'x-one-';
 
+/** The longest delay a Node timer honours; a longer one fires at once. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 /**
  * Headers that control the connection to One rather than describe the request.
  * Node also takes the TLS server name from `Host`, so a caller must not set it
@@ -78,6 +81,11 @@ export interface OneClientOptions {
   connectionKeys?: string[];
   /** Also load the platform catalog (available connectors). Defaults to true. */
   fetchConnectors?: boolean;
+  /**
+   * How long each page of a list read may take, body included: a whole number
+   * of milliseconds from 1 to 2^31 - 1. Defaults to `LIST_TIMEOUT_MS` (helpers.ts).
+   */
+  listTimeoutMs?: number;
 }
 
 /**
@@ -90,6 +98,7 @@ export class OneClient {
   private readonly identityType?: IdentityType;
   private readonly connectionKeys?: string[];
   private readonly fetchConnectors: boolean = true;
+  private readonly listTimeoutMs?: number;
   private connections: Connection[] = [];
   private connectors: ConnectionDefinition[] = [];
   private isInitialized = false;
@@ -120,6 +129,12 @@ export class OneClient {
       this.identityType = optionsOrSecret.identityType;
       this.connectionKeys = optionsOrSecret.connectionKeys;
       this.fetchConnectors = optionsOrSecret.fetchConnectors ?? true;
+      // Node runs a timer with any other delay at once, which would fail every list read.
+      const listTimeoutMs = optionsOrSecret.listTimeoutMs;
+      if (listTimeoutMs !== undefined && !(Number.isInteger(listTimeoutMs) && listTimeoutMs >= 1 && listTimeoutMs <= MAX_TIMER_MS)) {
+        throw new Error(`listTimeoutMs must be a whole number of milliseconds from 1 to ${MAX_TIMER_MS}`);
+      }
+      this.listTimeoutMs = listTimeoutMs;
     }
   }
 
@@ -190,7 +205,8 @@ export class OneClient {
       this.connections = await fetchPaginatedData<Connection>(
         url,
         headers,
-        Object.keys(additionalParams).length > 0 ? additionalParams : undefined
+        Object.keys(additionalParams).length > 0 ? additionalParams : undefined,
+        this.listTimeoutMs
       );
     } catch (error) {
       console.error("Failed to fetch connections:", describeError(error));
@@ -206,7 +222,7 @@ export class OneClient {
     try {
       const headers = this.generateHeaders();
       const url = `${this.baseUrl}/v1/available-connectors`;
-      this.connectors = await fetchPaginatedData<ConnectionDefinition>(url, headers);
+      this.connectors = await fetchPaginatedData<ConnectionDefinition>(url, headers, undefined, this.listTimeoutMs);
     } catch (error) {
       console.error("Failed to fetch connection definitions:", describeError(error));
       this.connectors = [];
@@ -353,7 +369,9 @@ export class OneClient {
   async listViewerLevels(): Promise<Map<string, ViewerAccessLevel>> {
     const rows = await fetchPaginatedData<{ key: string; viewerAccessLevel?: ViewerAccessLevel }>(
       `${this.baseUrl}/v1/connections`,
-      this.generateHeaders()
+      this.generateHeaders(),
+      undefined,
+      this.listTimeoutMs
     );
     return new Map(rows.flatMap((row) => (row.viewerAccessLevel ? [[row.key, row.viewerAccessLevel] as const] : [])));
   }

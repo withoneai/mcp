@@ -1,6 +1,6 @@
 {
   "name": "@withone/mcp",
-  "version": "2.6.0",
+  "version": "2.6.1",
   "description": "The local MCP server for One. Three tools that give your agent every app you have connected, over stdio with an API key.",
   "keywords": [
     "mcp",

@@ -8,7 +8,7 @@
  */
 
 import { AccessLevel, ActionAccess, PaginatedResponse, PermissionLevel, ConnectionAccess, ResolvedAllowedAction, Connection, ConnectionDefinition, KeyAccessDocument, KeyAccessRule, ListIntegrationsResponse, ViewerAccessLevel } from './types.js';
-import axios, { AxiosResponse } from 'axios';
+import axios, { AxiosError, AxiosResponse } from 'axios';
 import { ToolError } from './tool-error.js';
 import {
   parseSections,
@@ -73,6 +73,17 @@ export function describeError(error: unknown): Record<string, unknown> {
 }
 
 /**
+ * The error a list read that ran out of time fails with: axios's own timeout
+ * error rather than the cancellation the abort raised, so it reads as a
+ * timeout in the logs and as One not answering to the agent.
+ */
+function listTimeoutError(cause: unknown, timeoutMs: number): AxiosError {
+  const config = axios.isAxiosError(cause) ? cause.config : undefined;
+  const request = axios.isAxiosError(cause) ? cause.request : undefined;
+  return new AxiosError(`timeout of ${timeoutMs}ms exceeded`, AxiosError.ECONNABORTED, config, request);
+}
+
+/**
  * Paginates through API results by repeatedly calling a fetch function until all data is retrieved.
  * @param fetchFn - Function that fetches paginated data, takes skip and limit parameters
  * @param limit - Maximum number of items to fetch per request (default: 100)
@@ -106,16 +117,30 @@ export async function paginateResults<T>(
 }
 
 /**
+ * How long one page of a list read from One (the connections, the platform
+ * catalog, the viewer's levels) may take, from sending the request to the last
+ * byte of its body. Every tool waits on the first connections load, so a
+ * response that never finishes must fail that load rather than hold every tool
+ * for the life of the process. Each page has its own deadline, so a read of
+ * several pages can take longer in all. The connections re-read that a scoped
+ * server makes before running an action is held to it too; the action's own
+ * request is not.
+ */
+export const LIST_TIMEOUT_MS = 30 * 1000;
+
+/**
  * Generic function to fetch paginated data from any API endpoint
  * @param baseUrl - The base URL for the API endpoint (without query parameters)
  * @param headers - Headers to include in the request
  * @param additionalParams - Optional additional parameters to include in the request
+ * @param timeoutMs - How long each page may take, body included, before its request is aborted
  * @returns Promise that resolves to an array of all paginated results
  */
 export async function fetchPaginatedData<T>(
   baseUrl: string,
   headers: Record<string, string>,
-  additionalParams?: Record<string, string | number | boolean>
+  additionalParams?: Record<string, string | number | boolean>,
+  timeoutMs: number = LIST_TIMEOUT_MS
 ): Promise<T[]> {
   const fetchFn = async (page: number, limit: number): Promise<PaginatedResponse<T>> => {
     const params = {
@@ -124,15 +149,24 @@ export async function fetchPaginatedData<T>(
       ...additionalParams
     };
 
+    // A deadline over the whole exchange. Axios's own `timeout` stops counting
+    // once the headers arrive, so a body that keeps trickling in would never
+    // fail; aborting also closes the socket instead of leaving it open.
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), timeoutMs);
     try {
       const response: AxiosResponse<PaginatedResponse<T>> = await axios.get(baseUrl, {
         headers,
-        params
+        params,
+        signal: deadline.signal,
       });
       return response.data;
     } catch (error) {
-      console.error(`Failed to fetch from ${baseUrl}:`, describeError(error));
-      throw error;
+      const failure = deadline.signal.aborted ? listTimeoutError(error, timeoutMs) : error;
+      console.error(`Failed to fetch from ${baseUrl}:`, describeError(failure));
+      throw failure;
+    } finally {
+      clearTimeout(timer);
     }
   };
 
